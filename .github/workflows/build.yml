@@ -12,17 +12,16 @@ env:
   # The commits the patches were made for.
   SIDESTORE_COMMIT: 6c257acf15ef95a47759aaf4ff73819d5305d03a
   LIVECONTAINER_COMMIT: 8db91242de6e8aba139bbb97dcd897dc7ea6294b
+  LDID_URL: https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_arm64
 
 jobs:
   test:
     name: Test the retry logic
-    runs-on: xcode-27
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: "27.2"
+
       - name: Get SideSign and apply the patch
         run: |
           git clone https://github.com/LiveContainer/SideStore SideStore
@@ -31,18 +30,29 @@ jobs:
           git -C SideStore checkout "$SIDESTORE_COMMIT"
           git -C SideStore submodule update --init Dependencies/SideSign
           git -C SideStore/Dependencies/SideSign apply "$GITHUB_WORKSPACE/patches/SideSign.patch"
-      - run: swift test --package-path SideStore/Dependencies/SideSign
+
+      - name: Run SideSign tests on ARM64 Linux (iDroid)
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          prepare-swiftpm: "true"
+          toolchain-extras-asset: ""
+          command: |
+            git config --global --add safe.directory '*'
+            swift test --package-path SideStore/Dependencies/SideSign
+
+      - name: Unmount guest workspace
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
 
   build:
     name: Build the IPA
-    runs-on: xcode-27
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: "27.2"
-      - run: brew install ldid wget
 
       - name: Get the sources and apply the patches
         run: |
@@ -57,31 +67,93 @@ jobs:
           git -C LiveContainer fetch origin "$LIVECONTAINER_COMMIT"
           git -C LiveContainer checkout "$LIVECONTAINER_COMMIT"
           git -C LiveContainer submodule update --init --recursive
+          git -C LiveContainer apply "$GITHUB_WORKSPACE/patches/LiveContainer.patch"
+
+      - name: Set up headless Xcode on ARM64 Linux (iDroid)
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          enable-network: "true"
+          prepare-swiftpm: "false"
+          toolchain-extras-asset: ""
+
+      - name: Install ldid and dylibify for guest packaging
+        run: |
+          mkdir -p "${{ steps.xcode.outputs.root }}/usr/local/bin"
+          curl -fsSL -o "${{ steps.xcode.outputs.root }}/usr/local/bin/ldid" "$LDID_URL"
+          chmod +x "${{ steps.xcode.outputs.root }}/usr/local/bin/ldid"
+          curl -fsSL -o LiveContainer/dylibify \
+            https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify
+          chmod +x LiveContainer/dylibify
 
       - name: Build SideStore
-        run: make -C SideStore build fakesign ipa
+        run: |
+          "${{ steps.xcode.outputs.runner }}" \
+            --root "${{ steps.xcode.outputs.root }}" \
+            --ikernel "${{ steps.xcode.outputs.ikernel }}" \
+            --timeout 3600 \
+            -- /bin/bash -euc '
+              git config --global --add safe.directory "*"
+              cd /work/workspace/SideStore
+              xcodebuild -resolvePackageDependencies -project AltStore.xcodeproj -scheme SideStore
+              # RemotePairingKit includes <openssl/...> while OpenSSL.xcframework ships OpenSSL.framework;
+              # fix header casing for case-sensitive Linux ext4.
+              find /var/root/Library/Developer/Xcode/DerivedData \
+                -path "*/SourcePackages/checkouts/RemotePairingKit/*" \
+                \( -name "*.h" -o -name "*.c" -o -name "*.cpp" -o -name "*.mm" \) \
+                -exec sed -i "" "s|#include <openssl/|#include <OpenSSL/|g" {} +
+              make build fakesign ipa
+            '
 
       - name: Build LiveContainer
-        working-directory: LiveContainer
         run: |
-          xcodebuild archive -archivePath archive -scheme LiveContainer \
-            -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release
+          "${{ steps.xcode.outputs.runner }}" \
+            --root "${{ steps.xcode.outputs.root }}" \
+            --ikernel "${{ steps.xcode.outputs.ikernel }}" \
+            --timeout 3600 \
+            -- /bin/bash -euc '
+              git config --global --add safe.directory "*"
+              cd /work/workspace/LiveContainer
+              xcodebuild archive -archivePath archive -scheme LiveContainer \
+                -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release
+            '
 
       - name: Put the patched SideStore into LiveContainer
-        working-directory: LiveContainer
-        env:
-          scheme: LiveContainer
-          archive_path: archive
         run: |
-          # The script normally downloads the unpatched nightly SideStore.
-          url='https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa'
-          grep -qF "wget $url" .github/build_github.sh
-          sed -i '' "s|wget $url|cp \"$GITHUB_WORKSPACE/SideStore/SideStore.ipa\" SideStore.ipa|" .github/build_github.sh
-          if grep -qF "$url" .github/build_github.sh; then exit 1; fi
-          sh .github/build_github.sh
+          cd LiveContainer
+          # Patch the packaging script to use the pre-installed ldid/dylibify and our patched SideStore.
+          dylibify_url='https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify'
+          sidestore_url='https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa'
+          grep -qF "wget $dylibify_url" .github/build_github.sh
+          grep -qF "brew install ldid" .github/build_github.sh
+          grep -qF "wget $sidestore_url" .github/build_github.sh
+          sed -i "s|wget $dylibify_url|:|" .github/build_github.sh
+          sed -i "s|brew install ldid|:|" .github/build_github.sh
+          sed -i "s|wget $sidestore_url|cp /work/workspace/SideStore/SideStore.ipa SideStore.ipa|" .github/build_github.sh
+          if grep -qF "$dylibify_url" .github/build_github.sh; then exit 1; fi
+          if grep -qF "brew install ldid" .github/build_github.sh; then exit 1; fi
+          if grep -qF "$sidestore_url" .github/build_github.sh; then exit 1; fi
+
+          "${{ steps.xcode.outputs.runner }}" \
+            --root "${{ steps.xcode.outputs.root }}" \
+            --ikernel "${{ steps.xcode.outputs.ikernel }}" \
+            --timeout 1200 \
+            -- /bin/bash -euc '
+              cd /work/workspace/LiveContainer
+              export scheme=LiveContainer
+              export archive_path=archive
+              sh .github/build_github.sh
+            '
+
           # Fail if the packed SideStore is not the patched one.
           unzip -p LiveContainer+SideStore.ipa 'Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore' > packed
           grep -aq 'SignInFailover' packed
+
+      - name: Unmount guest workspace
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
 
       - uses: actions/upload-artifact@v4
         with:
